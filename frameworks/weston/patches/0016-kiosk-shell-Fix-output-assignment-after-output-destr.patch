@@ -1,0 +1,36 @@
+From fda6a5e48f056f49d4002ddec6d84315cae68900 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 2 Dec 2024 12:06:24 +0800
+Subject: [PATCH] kiosk-shell: Fix output assignment after output destruction
+
+Reset appid_output_assigned flag when an output is destroyed and prevent
+output assignment when no outputs are available to avoid invalid state.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ kiosk-shell/kiosk-shell.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/kiosk-shell/kiosk-shell.c b/kiosk-shell/kiosk-shell.c
+index 94c0a52..2fe2ef5 100644
+--- a/kiosk-shell/kiosk-shell.c
++++ b/kiosk-shell/kiosk-shell.c
+@@ -175,6 +175,7 @@ kiosk_shell_surface_notify_output_destroy(struct wl_listener *listener, void *da
+ 			     struct kiosk_shell_surface, output_destroy_listener);
+ 
+ 	kiosk_shell_surface_set_output(shsurf, NULL);
++	shsurf->appid_output_assigned = false;
+ }
+ 
+ static struct kiosk_shell_surface *
+@@ -1024,7 +1025,8 @@ desktop_surface_committed(struct weston_desktop_surface *desktop_surface,
+ 	if (surface->width == 0)
+ 		return;
+ 
+-	if (!shsurf->appid_output_assigned && app_id) {
++	if (!shsurf->appid_output_assigned && app_id &&
++	    !wl_list_empty(&shsurf->shell->output_list)) {
+ 		struct kiosk_shell_output *shoutput = NULL;
+ 
+ 		/* reset previous output being set in _added() as the output is

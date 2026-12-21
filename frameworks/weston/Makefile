@@ -46,6 +46,7 @@ MESON_ARGS += \
 	-Dbackend-pipewire=false \
 	-Dbackend-rdp=false \
 	-Dbackend-vnc=false \
+	-Dvnc-allow-no-pam=false \
 	-Dbackend-wayland=false \
 	-Ddeprecated-backend-x11=false \
 	-Drenderer-gl=true \
@@ -55,11 +56,13 @@ MESON_ARGS += \
 	-Dsystemd=false \
 	-Dtest-junit-xml=false \
 	-Ddemo-clients=true \
-	-Dsimple-clients=damage,im,shm,touch,egl,dmabuf-egl \
+	-Dsimple-clients=damage,im,pointer,shm,touch,egl,dmabuf-egl \
 	-Dshell-desktop=true \
 	-Dshell-ivi=true \
 	-Dshell-kiosk=true \
 	-Dshell-lua=false \
+	-Ddesktop-surface-control=true \
+	-Dkeyboard-pinyin=false \
 	-Dimage-jpeg=true \
 	-Dimage-webp=true \
 	-Dtools=calibrator,debug,info,terminal,touch-calibrator \
@@ -86,6 +89,7 @@ define Package/weston/install
 	$(CP) $(PKG_INSTALL_DIR)/usr/lib/weston/*.so* $(1)/usr/lib/weston
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(CP) $(PKG_INSTALL_DIR)/usr/bin/* $(1)/usr/bin
+	$(INSTALL_BIN) ./files/weston-calibration-helper.sh $(1)/usr/bin/weston-calibration-helper.sh
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(CP) $(PKG_INSTALL_DIR)/usr/libexec/* $(1)/usr/libexec
 	$(INSTALL_DIR) $(1)/usr/share/libweston-$(LIBWESTON_MAJOR)/protocols
@@ -94,6 +98,13 @@ define Package/weston/install
 		$(1)/usr/share/libweston-$(LIBWESTON_MAJOR)/protocols
 	$(INSTALL_DIR) $(1)/usr/share/weston
 	$(CP) $(PKG_INSTALL_DIR)/usr/share/weston/* $(1)/usr/share/weston
+	$(INSTALL_DIR) $(1)/etc/profile.d
+	$(INSTALL_DATA) ./files/weston.sh $(1)/etc/profile.d/weston.sh
+	$(INSTALL_DIR) $(1)/etc/xdg/weston/weston.ini.d
+	$(INSTALL_DATA) ./files/04-desktop-launcher-group.ini \
+		$(1)/etc/xdg/weston/weston.ini.d/04-desktop-launcher-group.ini
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/weston.init $(1)/etc/init.d/weston
 endef
 
 $(eval $(call BuildPackage,weston))

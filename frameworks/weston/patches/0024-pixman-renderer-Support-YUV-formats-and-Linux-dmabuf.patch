@@ -1,0 +1,596 @@
+From 78b47146b93fbbe96fd0f47fbd190a6eb4d974dc Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Fri, 3 Jul 2020 14:43:49 +0800
+Subject: [PATCH] pixman-renderer: Support YUV formats and Linux dmabuf buffers
+
+Add YUV formats (YUY2/YV12/I420/NV12/NV16, requiring custom pixman
+support) and basic Linux dmabuf buffer import support to
+pixman-renderer for contiguous buffers.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/pixel-formats.c                   |  11 +
+ libweston/renderer-pixman/meson.build       |   1 +
+ libweston/renderer-pixman/pixman-renderer.c | 390 +++++++++++++++++++-
+ meson.build                                 |  10 +
+ 4 files changed, 405 insertions(+), 7 deletions(-)
+
+diff --git a/libweston/pixel-formats.c b/libweston/pixel-formats.c
+index 1d13766..66807dd 100644
+--- a/libweston/pixel-formats.c
++++ b/libweston/pixel-formats.c
+@@ -716,6 +716,7 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.hsub = 2,
+ 		VULKAN_FORMAT(VK_FORMAT_G8B8G8R8_422_UNORM),
+ 		.bpp = 16, /* packed yuv */
++		PIXMAN_FMT(yuy2),
+ 	},
+ 	{
+ 		DRM_FORMAT(YVYU),
+@@ -748,6 +749,9 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.hsub = 2,
+ 		.vsub = 2,
+ 		VULKAN_FORMAT(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM),
++#ifdef HAVE_PIXMAN_NV12
++		PIXMAN_FMT(nv12),
++#endif
+ 	},
+ 	{
+ 		DRM_FORMAT(NV15),
+@@ -785,6 +789,9 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.hsub = 2,
+ 		.vsub = 1,
+ 		VULKAN_FORMAT(VK_FORMAT_G8_B8R8_2PLANE_422_UNORM),
++#ifdef HAVE_PIXMAN_NV16
++		PIXMAN_FMT(nv16),
++#endif
+ 	},
+ 	{
+ 		DRM_FORMAT(NV61),
+@@ -897,6 +904,9 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.hsub = 2,
+ 		.vsub = 2,
+ 		VULKAN_FORMAT(VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM),
++#ifdef HAVE_PIXMAN_I420
++		PIXMAN_FMT(i420),
++#endif
+ 	},
+ 	{
+ 		DRM_FORMAT(YVU420),
+@@ -905,6 +915,7 @@ static const struct pixel_format_info pixel_format_table[] = {
+ 		.chroma_order = ORDER_VU,
+ 		.hsub = 2,
+ 		.vsub = 2,
++		PIXMAN_FMT(yv12),
+ 	},
+ 	{
+ 		DRM_FORMAT(YUV422),
+diff --git a/libweston/renderer-pixman/meson.build b/libweston/renderer-pixman/meson.build
+index f1c53c2..2df65c2 100644
+--- a/libweston/renderer-pixman/meson.build
++++ b/libweston/renderer-pixman/meson.build
+@@ -1,5 +1,6 @@
+ srcs_renderer_pixman = [
+ 	'pixman-renderer.c',
++	linux_dmabuf_unstable_v1_server_protocol_h,
+ ]
+ 
+ deps_renderer_pixman = [
+diff --git a/libweston/renderer-pixman/pixman-renderer.c b/libweston/renderer-pixman/pixman-renderer.c
+index a41521f..b38b61c 100644
+--- a/libweston/renderer-pixman/pixman-renderer.c
++++ b/libweston/renderer-pixman/pixman-renderer.c
+@@ -44,8 +44,17 @@
+ #include "shared/xalloc.h"
+ 
+ #include <libweston/weston-log.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <linux/dma-buf.h>
+ #include <linux/input.h>
+ 
++#include "linux-dmabuf.h"
++#include "linux-dmabuf-unstable-v1-server-protocol.h"
++
+ struct pixman_output_state {
+ 	pixman_image_t *shadow_image;
+ 	const struct pixel_format_info *shadow_format;
+@@ -100,6 +109,13 @@ struct pixman_renderer {
+ 	pixman_indexed_t g8_table;
+ 
+ 	struct wl_signal destroy_signal;
++
++	struct weston_drm_format_array supported_dmabuf_formats;
++};
++
++struct dmabuf_data {
++	void *ptr;
++	size_t size;
+ };
+ 
+ static void
+@@ -405,8 +421,18 @@ repaint_region(struct weston_paint_node *pnode,
+ 	else
+ 		filter = PIXMAN_FILTER_NEAREST;
+ 
+-	if (ps->buffer_ref.buffer)
++	if (ps->buffer_ref.buffer &&
++	    ps->buffer_ref.buffer->type == WESTON_BUFFER_SHM) {
+ 		wl_shm_buffer_begin_access(ps->buffer_ref.buffer->shm_buffer);
++	} else if (ps->buffer_ref.buffer &&
++		   ps->buffer_ref.buffer->type == WESTON_BUFFER_DMABUF &&
++		   ps->buffer_ref.buffer->dmabuf) {
++		struct linux_dmabuf_buffer *dmabuf = ps->buffer_ref.buffer->dmabuf;
++		struct dma_buf_sync sync = {
++			.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
++		};
++		ioctl(dmabuf->attributes.fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++	}
+ 
+ 	if (pnode->alpha < 1.0) {
+ 		mask.alpha = 0xffff * pnode->alpha;
+@@ -415,7 +441,10 @@ repaint_region(struct weston_paint_node *pnode,
+ 		mask_image = NULL;
+ 	}
+ 
+-	if (source_clip)
++	if (source_clip &&
++	    (!ps->buffer_ref.buffer ||
++	     !ps->buffer_ref.buffer->pixel_format ||
++	     ps->buffer_ref.buffer->pixel_format->num_planes <= 1))
+ 		composite_clipped(output, ps->image, mask_image, target_image,
+ 				  &transform, filter, source_clip);
+ 	else
+@@ -425,8 +454,18 @@ repaint_region(struct weston_paint_node *pnode,
+ 	if (mask_image)
+ 		pixman_image_unref(mask_image);
+ 
+-	if (ps->buffer_ref.buffer)
++	if (ps->buffer_ref.buffer &&
++	    ps->buffer_ref.buffer->type == WESTON_BUFFER_SHM) {
+ 		wl_shm_buffer_end_access(ps->buffer_ref.buffer->shm_buffer);
++	} else if (ps->buffer_ref.buffer &&
++		   ps->buffer_ref.buffer->type == WESTON_BUFFER_DMABUF &&
++		   ps->buffer_ref.buffer->dmabuf) {
++		struct linux_dmabuf_buffer *dmabuf = ps->buffer_ref.buffer->dmabuf;
++		struct dma_buf_sync sync = {
++			.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
++		};
++		ioctl(dmabuf->attributes.fd[0], DMA_BUF_IOCTL_SYNC, &sync);
++	}
+ 
+ 	if (pr->repaint_debug)
+ 		pixman_image_composite32(PIXMAN_OP_OVER,
+@@ -901,14 +940,256 @@ pixman_renderer_surface_set_color(struct weston_surface *es,
+ 	ps->image = pixman_image_create_solid_fill(&color);
+ }
+ 
++static void
++pixman_renderer_destroy_dmabuf(struct linux_dmabuf_buffer *dmabuf)
++{
++	struct dmabuf_data *data = dmabuf->user_data;
++	linux_dmabuf_buffer_set_user_data(dmabuf, NULL, NULL);
++
++	if (data) {
++		if (data->ptr && data->ptr != MAP_FAILED)
++			munmap(data->ptr, data->size);
++
++		free(data);
++	}
++}
++
++static bool
++pixman_renderer_prepare_dmabuf(struct linux_dmabuf_buffer *dmabuf)
++{
++	struct dmabuf_attributes *attributes = &dmabuf->attributes;
++	const struct pixel_format_info *pinfo;
++	struct dmabuf_data *data;
++	void *ptr;
++	off_t seek_size;
++	size_t total_size, vstride0;
++	int i;
++
++	/* Only support linear or implicit modifiers */
++	if (attributes->modifier != DRM_FORMAT_MOD_INVALID &&
++	    attributes->modifier != DRM_FORMAT_MOD_LINEAR)
++		return false;
++
++	/* This importer cannot flip the image: reject every flag,
++	 * including Y_INVERT, instead of silently scanning it out
++	 * upside down. */
++	if (attributes->flags)
++		return false;
++
++	pinfo = pixel_format_get_info(attributes->format);
++	if (!pinfo || !pinfo->pixman_format)
++		return false;
++
++	if (attributes->n_planes <= 0 ||
++	    attributes->n_planes != pinfo->num_planes)
++		return false;
++
++	if (attributes->width <= 0 || attributes->height <= 0)
++		return false;
++
++	seek_size = lseek(attributes->fd[0], 0, SEEK_END);
++	if (seek_size <= 0)
++		return false;
++	total_size = (size_t)seek_size;
++
++	/* Pixman requires 4-byte aligned strides and positive values. */
++	if (attributes->stride[0] == 0 || (attributes->stride[0] & 3) != 0)
++		return false;
++
++	/* Check minimum row byte width for plane 0 */
++	if (pinfo->bpp > 0 &&
++	    attributes->stride[0] < (uint32_t)attributes->width * (pinfo->bpp / 8))
++		return false;
++
++	/* For single plane, validate full image extent */
++	if (attributes->n_planes == 1) {
++		uint64_t end = (uint64_t)attributes->offset[0] +
++			(uint64_t)attributes->stride[0] * attributes->height;
++		if (end > total_size)
++			return false;
++		goto out;
++	}
++
++	/* Multi-plane: require all planes to live in the same dmabuf object. */
++	{
++		struct stat st0;
++
++		if (fstat(attributes->fd[0], &st0) < 0)
++			return false;
++
++		for (i = 1; i < attributes->n_planes; i++) {
++			struct stat st;
++
++			if (fstat(attributes->fd[i], &st) < 0)
++				return false;
++			if (st.st_dev != st0.st_dev || st.st_ino != st0.st_ino)
++				return false;
++			if (attributes->stride[i] == 0 ||
++			    attributes->offset[i] <= attributes->offset[i - 1])
++				return false;
++		}
++	}
++
++	vstride0 = (attributes->offset[1] - attributes->offset[0]) /
++		attributes->stride[0];
++	if (vstride0 < (size_t)attributes->height)
++		return false;
++
++	for (i = 1; i < attributes->n_planes; i++) {
++		size_t size = attributes->offset[i] - attributes->offset[i - 1];
++		size_t vstride = size / attributes->stride[i - 1];
++
++		if (vstride == 0 ||
++		    (uint64_t)attributes->offset[i - 1] + size > total_size)
++			return false;
++
++		if ((vstride != vstride0 && vstride != vstride0 / 2) ||
++		    (attributes->stride[i] != attributes->stride[0] &&
++		     attributes->stride[i] != attributes->stride[0] / 2))
++			return false;
++	}
++
++	/* Validate the final chroma plane fits within total_size */
++	{
++		int last = attributes->n_planes - 1;
++		int vsub = pinfo->vsub ? pinfo->vsub : 1;
++		uint64_t chroma_h = (attributes->height + vsub - 1) / vsub;
++		uint64_t end = (uint64_t)attributes->offset[last] +
++			(uint64_t)attributes->stride[last] * chroma_h;
++		if (end > total_size)
++			return false;
++	}
++
++out:
++	ptr = mmap(NULL, total_size, PROT_READ, MAP_SHARED,
++		   attributes->fd[0], 0);
++	if (ptr == MAP_FAILED)
++		return false;
++
++	data = zalloc(sizeof *data);
++	if (!data) {
++		munmap(ptr, total_size);
++		return false;
++	}
++
++	data->size = total_size;
++	data->ptr = ptr;
++	linux_dmabuf_buffer_set_user_data(dmabuf, data,
++					  pixman_renderer_destroy_dmabuf);
++	return true;
++}
++
++static void
++pixman_renderer_attach_dmabuf(struct weston_surface *es,
++			      struct weston_buffer *buffer,
++			      struct linux_dmabuf_buffer *dmabuf)
++{
++	struct pixman_surface_state *ps = get_surface_state(es);
++	struct dmabuf_attributes *attributes = &dmabuf->attributes;
++	struct dmabuf_data *data;
++	pixman_format_code_t pixman_format;
++	size_t vstride;
++
++	data = linux_dmabuf_buffer_get_user_data(dmabuf);
++	if (!data || !data->ptr) {
++		weston_buffer_reference(&ps->buffer_ref, NULL,
++					BUFFER_WILL_NOT_BE_ACCESSED);
++		weston_buffer_release_reference(&ps->buffer_release_ref,
++						NULL);
++		return;
++	}
++
++	buffer->width = attributes->width;
++	buffer->height = attributes->height;
++
++	if (attributes->n_planes == 1)
++		vstride = attributes->height;
++	else
++		vstride = (attributes->offset[1] - attributes->offset[0]) /
++			attributes->stride[0];
++
++	switch (attributes->format) {
++	case DRM_FORMAT_RGBA8888:
++		pixman_format = PIXMAN_r8g8b8a8;
++		break;
++	case DRM_FORMAT_RGBX8888:
++		pixman_format = PIXMAN_r8g8b8x8;
++		break;
++	case DRM_FORMAT_BGRA8888:
++		pixman_format = PIXMAN_b8g8r8a8;
++		break;
++	case DRM_FORMAT_BGRX8888:
++		pixman_format = PIXMAN_b8g8r8x8;
++		break;
++	case DRM_FORMAT_ABGR8888:
++		pixman_format = PIXMAN_a8b8g8r8;
++		break;
++	case DRM_FORMAT_XBGR8888:
++		pixman_format = PIXMAN_x8b8g8r8;
++		break;
++	case DRM_FORMAT_BGR888:
++		pixman_format = PIXMAN_b8g8r8;
++		break;
++	case DRM_FORMAT_ARGB8888:
++		pixman_format = PIXMAN_a8r8g8b8;
++		break;
++	case DRM_FORMAT_XRGB8888:
++		pixman_format = PIXMAN_x8r8g8b8;
++		break;
++	case DRM_FORMAT_RGB888:
++		pixman_format = PIXMAN_r8g8b8;
++		break;
++	case DRM_FORMAT_YUYV:
++		pixman_format = PIXMAN_yuy2;
++		break;
++	case DRM_FORMAT_YVU420:
++		pixman_format = PIXMAN_yv12;
++		break;
++#ifdef HAVE_PIXMAN_I420
++	case DRM_FORMAT_YUV420:
++		pixman_format = PIXMAN_i420;
++		break;
++#endif
++#ifdef HAVE_PIXMAN_NV12
++	case DRM_FORMAT_NV12:
++		pixman_format = PIXMAN_nv12;
++		break;
++#endif
++#ifdef HAVE_PIXMAN_NV16
++	case DRM_FORMAT_NV16:
++		pixman_format = PIXMAN_nv16;
++		break;
++#endif
++	default:
++		weston_log("Unsupported dmabuf format\n");
++		weston_buffer_reference(&ps->buffer_ref, NULL,
++					BUFFER_WILL_NOT_BE_ACCESSED);
++		weston_buffer_release_reference(&ps->buffer_release_ref,
++						NULL);
++		return;
++	}
++
++	ps->image = pixman_image_create_bits(pixman_format,
++					     buffer->width, vstride,
++					     data->ptr + attributes->offset[0],
++					     attributes->stride[0]);
++
++	ps->buffer_destroy_listener.notify =
++		buffer_state_handle_buffer_destroy;
++	wl_signal_add(&buffer->destroy_signal,
++		      &ps->buffer_destroy_listener);
++}
++
+ static void
+ pixman_renderer_attach(struct weston_paint_node *pnode)
+ {
+ 	struct pixman_renderer *renderer = get_renderer(pnode->output->compositor);
+ 	struct weston_surface *es = pnode->surface;
++	struct weston_compositor *ec = es->compositor;
+ 	struct weston_buffer *buffer = pnode->surface->buffer_ref.buffer;
+ 	struct pixman_surface_state *ps = get_surface_state(es);
+ 	struct wl_shm_buffer *shm_buffer;
++	struct linux_dmabuf_buffer *dmabuf;
+ 	const struct pixel_format_info *pixel_info;
+ 
+ 	weston_buffer_reference(&ps->buffer_ref, buffer,
+@@ -943,10 +1224,16 @@ pixman_renderer_attach(struct weston_paint_node *pnode)
+ 	}
+ 
+ 	if (buffer->type != WESTON_BUFFER_SHM) {
+-		weston_log("Pixman renderer supports only SHM buffers\n");
+-		weston_buffer_reference(&ps->buffer_ref, NULL,
+-					BUFFER_WILL_NOT_BE_ACCESSED);
+-		weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
++		if ((dmabuf = linux_dmabuf_buffer_get(ec, buffer->resource))) {
++			pixman_renderer_attach_dmabuf(es, buffer, dmabuf);
++		} else {
++			weston_log("unhandled buffer type!\n");
++			weston_buffer_reference(&ps->buffer_ref, NULL,
++						BUFFER_WILL_NOT_BE_ACCESSED);
++			weston_buffer_release_reference(&ps->buffer_release_ref,
++							NULL);
++		}
++
+ 		return;
+ 	}
+ 
+@@ -1062,6 +1349,7 @@ pixman_renderer_destroy(struct weston_compositor *ec)
+ 	wl_signal_emit(&pr->destroy_signal, pr);
+ 	weston_binding_destroy(pr->debug_binding);
+ 	weston_log_scope_destroy(pr->paint_node_scope);
++	weston_drm_format_array_fini(&pr->supported_dmabuf_formats);
+ 	free(pr);
+ 
+ 	ec->renderer = NULL;
+@@ -1281,12 +1569,79 @@ debug_binding(struct weston_keyboard *keyboard, const struct timespec *time,
+ 
+ static struct pixman_renderer_interface pixman_renderer_interface;
+ 
++static bool
++pixman_renderer_import_dmabuf(struct weston_compositor *ec,
++			      struct linux_dmabuf_buffer *dmabuf)
++{
++	return pixman_renderer_prepare_dmabuf(dmabuf);
++}
++
++static const struct weston_drm_format_array *
++pixman_renderer_get_supported_dmabuf_formats(struct weston_compositor *ec)
++{
++	struct pixman_renderer *pr = get_renderer(ec);
++
++	return &pr->supported_dmabuf_formats;
++}
++
++static int
++populate_supported_dmabuf_formats(struct weston_compositor *ec,
++			   struct weston_drm_format_array *supported_dmabuf_formats)
++{
++	struct weston_drm_format *fmt;
++	int i, ret = 0;
++
++	/* TODO: support more formats */
++	static const int formats[] = {
++		DRM_FORMAT_ARGB8888,
++		DRM_FORMAT_XRGB8888,
++		DRM_FORMAT_RGBA8888,
++		DRM_FORMAT_RGBX8888,
++		DRM_FORMAT_ABGR8888,
++		DRM_FORMAT_XBGR8888,
++		DRM_FORMAT_BGRA8888,
++		DRM_FORMAT_BGRX8888,
++		DRM_FORMAT_YUYV,
++		DRM_FORMAT_YVU420,
++#ifdef HAVE_PIXMAN_I420
++		DRM_FORMAT_YUV420,
++#endif
++#ifdef HAVE_PIXMAN_NV12
++		DRM_FORMAT_NV12,
++#endif
++#ifdef HAVE_PIXMAN_NV16
++		DRM_FORMAT_NV16,
++#endif
++	};
++
++	int num_formats = ARRAY_LENGTH(formats);
++
++	for (i = 0; i < num_formats; i++) {
++		fmt = weston_drm_format_array_add_format(supported_dmabuf_formats,
++							 formats[i]);
++		if (!fmt) {
++			ret = -1;
++			goto out;
++		}
++
++		/* Always add DRM_FORMAT_MOD_INVALID, as EGL implementations
++		 * support implicit modifiers. */
++		ret = weston_drm_format_add_modifier(fmt, DRM_FORMAT_MOD_INVALID);
++		if (ret < 0)
++			goto out;
++	}
++
++out:
++	return ret;
++}
++
+ static struct weston_renderer *
+ pixman_renderer_init(struct weston_compositor *ec)
+ {
+ 	struct pixman_renderer *renderer;
+ 	const struct pixel_format_info *pixel_info, *info_argb8888, *info_xrgb8888;
+ 	unsigned int i, num_formats;
++	int ret;
+ 
+ 	if (ec->renderer_restricted_context) {
+ 		weston_log("Pixman renderer does not support restricted context\n");
+@@ -1322,6 +1677,16 @@ pixman_renderer_init(struct weston_compositor *ec)
+ 	ec->capabilities |= WESTON_CAP_ROTATION_ANY;
+ 	ec->capabilities |= WESTON_CAP_VIEW_CLIP_MASK;
+ 
++	weston_drm_format_array_init(&renderer->supported_dmabuf_formats);
++
++	ret = populate_supported_dmabuf_formats(ec, &renderer->supported_dmabuf_formats);
++	if (ret < 0) {
++		weston_drm_format_array_fini(&renderer->supported_dmabuf_formats);
++		ec->renderer = NULL;
++		free(renderer);
++		return NULL;
++	}
++
+ 	renderer->debug_binding =
+ 		weston_compositor_add_debug_binding(ec, KEY_R,
+ 						    debug_binding, ec);
+@@ -1345,6 +1710,12 @@ pixman_renderer_init(struct weston_compositor *ec)
+ 		if (pixel_info == info_argb8888 || pixel_info == info_xrgb8888)
+ 			continue;
+ 
++		/* Multi-planar YUV formats cannot be safely validated via wl_shm
++		 * (libwayland only bounds-checks plane 0); expose them via dmabuf only. */
++		if (pixel_info->color_model == COLOR_MODEL_YUV &&
++		    pixel_info->num_planes > 1)
++			continue;
++
+ 		wl_display_add_shm_format(ec->wl_display, pixel_info->format);
+ 	}
+ 
+@@ -1352,6 +1723,11 @@ pixman_renderer_init(struct weston_compositor *ec)
+ 
+ 	wl_signal_init(&renderer->destroy_signal);
+ 
++	renderer->base.import_dmabuf = pixman_renderer_import_dmabuf;
++
++	renderer->base.get_supported_dmabuf_formats =
++		pixman_renderer_get_supported_dmabuf_formats;
++
+ 	return &renderer->base;
+ }
+ 
+diff --git a/meson.build b/meson.build
+index 99a4dde..cc91e66 100644
+--- a/meson.build
++++ b/meson.build
+@@ -185,6 +185,16 @@ dep_libdrm = dependency('libdrm', version: '>= 2.4.108')
+ dep_libdrm_headers = dep_libdrm.partial_dependency(compile_args: true)
+ dep_threads = dependency('threads')
+ 
++if cc.has_header_symbol('pixman.h', 'PIXMAN_nv12', dependencies : dep_pixman)
++  config_h.set('HAVE_PIXMAN_NV12', 1)
++endif
++if cc.has_header_symbol('pixman.h', 'PIXMAN_i420', dependencies : dep_pixman)
++  config_h.set('HAVE_PIXMAN_I420', 1)
++endif
++if cc.has_header_symbol('pixman.h', 'PIXMAN_nv16', dependencies : dep_pixman)
++  config_h.set('HAVE_PIXMAN_NV16', 1)
++endif
++
+ dep_lcms2 = dependency('lcms2', version: '>= 2.16', required: false)
+ if dep_lcms2.found()
+ 	config_h.set('HAVE_LCMS', '1')

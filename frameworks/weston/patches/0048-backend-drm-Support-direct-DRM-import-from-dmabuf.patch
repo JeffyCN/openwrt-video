@@ -1,0 +1,85 @@
+From 564a84a31ccece756b0bcc5ff70a8d0e25a6d161 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Mon, 7 Mar 2022 15:56:19 +0800
+Subject: [PATCH] backend-drm: Support direct DRM import from dmabuf
+
+Use the direct DRM import path when GBM import fails, improving
+compatibility.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/fb.c | 41 +++++++++++++++++++++++++-------------
+ 1 file changed, 27 insertions(+), 14 deletions(-)
+
+diff --git a/libweston/backend-drm/fb.c b/libweston/backend-drm/fb.c
+index 5f5fda5..4f1f78e 100644
+--- a/libweston/backend-drm/fb.c
++++ b/libweston/backend-drm/fb.c
+@@ -370,10 +370,11 @@ drm_fb_destroy_dmabuf(struct drm_fb *fb)
+ {
+ 	int i;
+ 
+-	/* We deliberately do not close the GEM handles here; GBM manages
+-	 * their lifetime through the BO. */
+-	if (fb->bo)
++	if (fb->bo) {
++		/* We deliberately do not close the GEM handles here; GBM manages
++		 * their lifetime through the BO. */
+ 		gbm_bo_destroy(fb->bo);
++	}
+ 
+ 	/*
+ 	 * If we imported the dmabuf into a scanout device, we are responsible
+@@ -461,12 +462,10 @@ drm_fb_get_from_dmabuf_attributes(struct dmabuf_attributes *attributes,
+ 			fb->num_duped_fds++;
+ 		}
+ 	} else {
++		/* On GBM import failure fall through with fb->bo == NULL so
++		 * direct DRM prime import gets a chance. */
+ 		fb->bo = gbm_bo_import(backend->gbm, GBM_BO_IMPORT_FD_MODIFIER,
+ 				       &import_mod, GBM_BO_USE_SCANOUT);
+-		if (!fb->bo) {
+-			*vopf_mask |= VOPF_GBM_BO_IMPORT_FAILED;
+-			goto err_free;
+-		}
+ 	}
+ 
+ 	fb->width = attributes->width;
+@@ -495,15 +494,29 @@ drm_fb_get_from_dmabuf_attributes(struct dmabuf_attributes *attributes,
+ 	}
+ 
+ 	fb->num_planes = attributes->n_planes;
+-	for (i = 0; fb->bo && i < attributes->n_planes; i++) {
+-		union gbm_bo_handle handle;
++	if (fb->bo) {
++		for (i = 0; i < attributes->n_planes; i++) {
++			union gbm_bo_handle handle;
+ 
+-	        handle = gbm_bo_get_handle_for_plane(fb->bo, i);
+-		if (handle.s32 == -1) {
+-			*vopf_mask |= VOPF_GBM_BO_GET_HANDLE_FAILED;
+-			goto err_free;
++			handle = gbm_bo_get_handle_for_plane(fb->bo, i);
++			if (handle.s32 == -1) {
++				*vopf_mask |= VOPF_GBM_BO_GET_HANDLE_FAILED;
++				goto err_free;
++			}
++			fb->handles[i] = handle.u32;
++		}
++	} else if (!fb->direct_display) {
++		fb->scanout_device = device;
++		for (i = 0; i < fb->num_planes; i++) {
++			uint32_t handle = 0;
++
++			if (drmPrimeFDToHandle(fb->fd, import_mod.fds[i],
++					       &handle)) {
++				*vopf_mask |= VOPF_GBM_BO_IMPORT_FAILED;
++				goto err_free;
++			}
++			fb->handles[i] = gem_handle_get(device, handle);
+ 		}
+-		fb->handles[i] = handle.u32;
+ 	}
+ 
+ 	if (drm_fb_addfb(device, fb) != 0) {

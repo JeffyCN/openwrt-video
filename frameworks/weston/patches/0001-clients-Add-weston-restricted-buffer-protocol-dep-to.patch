@@ -1,0 +1,29 @@
+From b53c5455c6ec006cfaba136d0cca82012be0ed85 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 09:51:59 +0800
+Subject: [PATCH] clients: Add weston-restricted-buffer protocol dep to
+ screenshooter
+
+weston-screenshooter links shared/client-buffer-util.c which includes
+weston-restricted-buffer-client-protocol.h; list the generated protocol
+files so builds with -Ddemo-clients=false do not fail.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ clients/meson.build | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/clients/meson.build b/clients/meson.build
+index 62b4ed0..708b29e 100644
+--- a/clients/meson.build
++++ b/clients/meson.build
+@@ -518,6 +518,8 @@ if get_option('shell-desktop') or get_option('shell-kiosk') or get_option('shell
+ 		'screenshot.c',
+ 		weston_output_capture_client_protocol_h,
+ 		weston_output_capture_protocol_c,
++		weston_restricted_buffer_client_protocol_h,
++		weston_restricted_buffer_protocol_c,
+ 		include_directories: common_inc,
+ 		dependencies: [
+ 			dep_client_buffer,

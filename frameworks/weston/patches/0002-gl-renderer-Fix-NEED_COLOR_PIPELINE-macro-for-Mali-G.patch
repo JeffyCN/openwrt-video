@@ -1,0 +1,40 @@
+From 2db9d783194a4036f8af81a35d79d66bdaa2527d Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 09:54:50 +0800
+Subject: [PATCH] gl-renderer: Fix NEED_COLOR_PIPELINE macro for Mali GLSL 100
+
+Mali's GLSL ES 1.00 preprocessor rejects backslash line continuations
+inside #define, and #ifdef NEED_COLOR_PIPELINE was always true. Put the
+macro on a single line and check #if NEED_COLOR_PIPELINE.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/renderer-gl/fragment.glsl | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/libweston/renderer-gl/fragment.glsl b/libweston/renderer-gl/fragment.glsl
+index dc2aa1e..adcc7bf 100644
+--- a/libweston/renderer-gl/fragment.glsl
++++ b/libweston/renderer-gl/fragment.glsl
+@@ -83,10 +83,7 @@
+ #define HIGHPRECISION mediump
+ #endif
+ 
+-#define NEED_COLOR_PIPELINE \
+-	(DEF_COLOR_PRE_CURVE != SHADER_COLOR_CURVE_IDENTITY || \
+-	 DEF_COLOR_MAPPING != SHADER_COLOR_MAPPING_IDENTITY || \
+-	 DEF_COLOR_POST_CURVE != SHADER_COLOR_CURVE_IDENTITY)
++#define NEED_COLOR_PIPELINE (DEF_COLOR_PRE_CURVE != SHADER_COLOR_CURVE_IDENTITY || DEF_COLOR_MAPPING != SHADER_COLOR_MAPPING_IDENTITY || DEF_COLOR_POST_CURVE != SHADER_COLOR_CURVE_IDENTITY)
+ 
+ /*
+  * Color management requires accuracy, so HIGHPRECISION is used as the default
+@@ -95,7 +92,7 @@
+  * with HIGHPRECISION. Types not covered by 'precision float' (e.g. sampler3D)
+  * must always be qualified explicitly.
+  */
+-#ifdef NEED_COLOR_PIPELINE
++#if NEED_COLOR_PIPELINE
+ precision HIGHPRECISION float;
+ #else
+ precision mediump float;

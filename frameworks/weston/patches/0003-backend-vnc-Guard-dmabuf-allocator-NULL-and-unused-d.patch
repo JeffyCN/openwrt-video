@@ -1,0 +1,78 @@
+From 21a7eab0fd474c4901e07975f33538fcbb483b08 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 10:13:54 +0800
+Subject: [PATCH] backend-vnc: Guard dmabuf allocator NULL and unused dmabuf
+ cleanup
+
+Check renderer->dmabuf_alloc and renderer->create_renderbuffer_dmabuf
+before enabling VNC dmabuf mode to prevent NULL dereference when no
+GBM allocator is available. Also destroy buffer->dma if
+nvnc_buffer_from_gbm_bo() fails or if vnc_buffer_cleanup() runs before
+a renderbuffer took ownership of buffer->dma, and bail out cleanly if
+vnc_renderbuffer_create() returns NULL.
+
+Upstream: Pending
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-vnc/vnc.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/libweston/backend-vnc/vnc.c b/libweston/backend-vnc/vnc.c
+index f6ec284..bf3a9ab 100644
+--- a/libweston/backend-vnc/vnc.c
++++ b/libweston/backend-vnc/vnc.c
+@@ -320,6 +320,8 @@ vnc_buffer_cleanup(void *userdata)
+ 
+ 	if (buffer->rb)
+ 		rdr->destroy_renderbuffer(buffer->rb);
++	else if (buffer->dma)
++		buffer->dma->destroy(buffer->dma);
+ 	free(buffer);
+ }
+ 
+@@ -343,10 +345,16 @@ vnc_buffer_alloc(struct nvnc_buffer_pool* pool)
+ 					  current_mode->height,
+ 					  output->backend->formats[0]->format,
+ 					  modifier, ARRAY_LENGTH(modifier));
+-		if (buffer->dma)
++		if (buffer->dma) {
+ 			nvnc_buffer = nvnc_buffer_from_gbm_bo(buffer->dma->bo);
+-		else
++			if (!nvnc_buffer) {
++				buffer->dma->destroy(buffer->dma);
++				buffer->dma = NULL;
++				output->use_dma = false;
++			}
++		} else {
+ 			output->use_dma = false;
++		}
+ 	}
+ 
+ 	if (!nvnc_buffer)
+@@ -797,9 +805,14 @@ vnc_update_buffer(struct nvnc_display *display, struct pixman_region32 *damage)
+ 				       current_mode->width);
+ 	nvnc_buffer_unref(nvnc_buffer);
+ 
+-	if (!vnc_buffer->rb)
++	if (!vnc_buffer->rb) {
+ 		vnc_buffer->rb = vnc_renderbuffer_create(output, frame,
+ 							 vnc_buffer->dma);
++		if (!vnc_buffer->rb) {
++			nvnc_frame_unref(frame);
++			return;
++		}
++	}
+ 
+ 	vnc_log_damage(backend, damage);
+ 
+@@ -1005,7 +1018,9 @@ vnc_create_output(struct weston_backend *backend, const char *name)
+ 	output->base.attach_head = NULL;
+ 
+ 	output->backend = b;
+-	output->use_dma = b->compositor->renderer->import_dmabuf != NULL;
++	output->use_dma = b->compositor->renderer->import_dmabuf != NULL &&
++			  b->compositor->renderer->dmabuf_alloc != NULL &&
++			  b->compositor->renderer->create_renderbuffer_dmabuf != NULL;
+ 
+ 	weston_compositor_add_pending_output(&output->base, b->compositor);
+ 

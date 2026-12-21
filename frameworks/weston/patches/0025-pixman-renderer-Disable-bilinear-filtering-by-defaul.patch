@@ -1,0 +1,43 @@
+From 1979835847bdcf9963a60f899a68c23f2f68be79 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Thu, 20 Jul 2023 18:09:50 +0800
+Subject: [PATCH] pixman-renderer: Disable bilinear filtering by default
+
+Disable slow bilinear filtering by default. Set WESTON_PIXMAN_ALLOW_BILINEAR
+environment variable to enable it.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/renderer-pixman/pixman-renderer.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libweston/renderer-pixman/pixman-renderer.c b/libweston/renderer-pixman/pixman-renderer.c
+index b38b61c..8a181b0 100644
+--- a/libweston/renderer-pixman/pixman-renderer.c
++++ b/libweston/renderer-pixman/pixman-renderer.c
+@@ -101,6 +101,7 @@ struct pixman_renderer {
+ 	struct weston_renderer base;
+ 
+ 	int repaint_debug;
++	bool allow_bilinear;
+ 	pixman_image_t *debug_color;
+ 	struct weston_binding *debug_binding;
+ 	struct weston_log_scope *paint_node_scope;
+@@ -416,7 +417,7 @@ repaint_region(struct weston_paint_node *pnode,
+ 	weston_matrix_to_pixman_transform(&transform,
+ 					  &pnode->output_to_buffer_matrix);
+ 
+-	if (pnode->needs_filtering)
++	if (pr->allow_bilinear && pnode->needs_filtering)
+ 		filter = PIXMAN_FILTER_BILINEAR;
+ 	else
+ 		filter = PIXMAN_FILTER_NEAREST;
+@@ -1656,6 +1657,7 @@ pixman_renderer_init(struct weston_compositor *ec)
+ 	renderer = xzalloc(sizeof *renderer);
+ 
+ 	renderer->repaint_debug = 0;
++	renderer->allow_bilinear = getenv("WESTON_PIXMAN_ALLOW_BILINEAR") != NULL;
+ 	renderer->debug_color = NULL;
+ 	renderer->base.repaint_output = pixman_renderer_repaint_output;
+ 	renderer->base.resize_output = pixman_renderer_resize_output;

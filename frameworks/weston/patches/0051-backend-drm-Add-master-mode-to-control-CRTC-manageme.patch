@@ -1,0 +1,73 @@
+From b24594a08a1e1b926688ef7095b52b5a7f7bf71a Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Wed, 27 Apr 2022 15:17:39 +0800
+Subject: [PATCH] backend-drm: Add master mode to control CRTC management
+
+Stop disabling unused CRTCs by default to allow multiple Weston
+instances to run on different monitors. Set WESTON_DRM_MASTER=1 to
+revert to original behavior and manage all CRTCs.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm-internal.h | 3 +++
+ libweston/backend-drm/drm.c          | 8 ++++++++
+ libweston/backend-drm/kms.c          | 5 ++++-
+ 3 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index d768a7f..06309ca 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -346,6 +346,9 @@ struct drm_backend {
+ 	/* Virtual screen size for resolution scaling */
+ 	int virtual_width;
+ 	int virtual_height;
++
++	/* Master mode flag, controls CRTC management */
++	bool master;
+ };
+ 
+ struct drm_mode {
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index beccf56..e48e856 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -3133,6 +3133,10 @@ drm_output_detach_crtc(struct drm_output *output)
+ 
+ 	crtc->output = NULL;
+ 	output->crtc = NULL;
++
++	/* HACK: This is done here instead of in kms.c for the master mode */
++	drmModeSetCrtc(crtc->device->kms_device->fd,
++		       crtc->crtc_id, 0, 0, 0, NULL, 0, NULL);
+ }
+ 
+ static bool
+@@ -5098,6 +5102,10 @@ drm_backend_create(struct weston_compositor *compositor,
+ 		}
+ 	}
+ 
++	buf = getenv("WESTON_DRM_MASTER");
++	if (buf && buf[0] == '1')
++		b->master = true;
++
+ 	wl_list_init(&b->kms_list);
+ 
+ 	b->compositor = compositor;
+diff --git a/libweston/backend-drm/kms.c b/libweston/backend-drm/kms.c
+index 58c1ade..16eca8f 100644
+--- a/libweston/backend-drm/kms.c
++++ b/libweston/backend-drm/kms.c
+@@ -2120,7 +2120,10 @@ drm_pending_state_apply_atomic(struct drm_pending_state *pending_state,
+ 	if (device->retry_with_modeset)
+ 		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+ 
+-	if (device->recovery_status == DRM_RECOVERY_SCHEDULED) {
++	if (device->recovery_status == DRM_RECOVERY_SCHEDULED)
++		flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
++
++	if (b->master && device->recovery_status == DRM_RECOVERY_SCHEDULED) {
+ 		struct weston_head *head_base;
+ 		struct drm_writeback *wb;
+ 		struct drm_head *head;

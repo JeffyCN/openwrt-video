@@ -1,0 +1,180 @@
+From d4c8a8aabcedccc6eed20b3de3d5c1126289df97 Mon Sep 17 00:00:00 2001
+From: Jeffy Chen <jeffy.chen@rock-chips.com>
+Date: Tue, 15 Dec 2026 09:30:27 +0800
+Subject: [PATCH] backend-drm: Support increasing the number of render buffers
+
+Allow configuring the number of DRM output render buffers via
+WESTON_DRM_MIN_BUFFERS (clamped to 2..16) across GL surfaceless,
+Vulkan, and Pixman renderers.
+
+Upstream: Inappropriate [Rockchip specific]
+Signed-off-by: Jeffy Chen <jeffy.chen@rock-chips.com>
+---
+ libweston/backend-drm/drm-gbm.c      | 19 +++++++++++++------
+ libweston/backend-drm/drm-internal.h |  9 ++++++---
+ libweston/backend-drm/drm.c          | 22 ++++++++++++++++------
+ 3 files changed, 35 insertions(+), 15 deletions(-)
+
+diff --git a/libweston/backend-drm/drm-gbm.c b/libweston/backend-drm/drm-gbm.c
+index 36c7f65..c1d2ba6 100644
+--- a/libweston/backend-drm/drm-gbm.c
++++ b/libweston/backend-drm/drm-gbm.c
+@@ -604,7 +604,7 @@ create_renderbuffers(struct gbm_device *gbm, struct drm_output *output)
+ {
+ 	struct weston_compositor *compositor = output->base.compositor;
+ 	struct weston_renderer *renderer = compositor->renderer;
+-	unsigned int num_buffers = ARRAY_LENGTH(output->renderbuffer);
++	unsigned int num_buffers = output->num_images;
+ 	struct drm_device *device = output->device;
+ 
+ 	for (unsigned int i = 0; i < num_buffers; i++) {
+@@ -815,8 +815,11 @@ drm_output_fini_egl(struct drm_output *output)
+ 		return;
+ 	}
+ 
+-	for (unsigned int i = 0; i < ARRAY_LENGTH(output->renderbuffer); i++)
++	for (unsigned int i = 0; i < output->num_images; i++) {
+ 		drm_fb_unref(output->renderbuffer_fb[i]);
++		output->renderbuffer_fb[i] = NULL;
++		output->renderbuffer[i] = NULL;
++	}
+ }
+ 
+ void
+@@ -831,9 +834,13 @@ drm_output_fini_vulkan(struct drm_output *output)
+ 		drm_plane_reset_state(output->scanout_handle->plane);
+ 	}
+ 
+-	for (unsigned int i = 0; i < ARRAY_LENGTH(output->renderbuffer); i++) {
++	for (unsigned int i = 0; i < output->num_images; i++) {
+ 		drm_fb_unref(output->renderbuffer_fb[i]);
+-		renderer->destroy_renderbuffer(output->renderbuffer[i]);
++		output->renderbuffer_fb[i] = NULL;
++		if (output->renderbuffer[i]) {
++			renderer->destroy_renderbuffer(output->renderbuffer[i]);
++			output->renderbuffer[i] = NULL;
++		}
+ 	}
+ 
+ 	renderer->vulkan->output_destroy(&output->base);
+@@ -854,7 +861,7 @@ drm_output_render_gl_surfaceless(struct drm_output_state *state, pixman_region32
+ 
+ 	ret = drm_fb_ref(output->renderbuffer_fb[output->current_image]);
+ 
+-	output->current_image = (output->current_image + 1) % ARRAY_LENGTH(output->renderbuffer);
++	output->current_image = (output->current_image + 1) % output->num_images;
+ 
+ 	return ret;
+ }
+@@ -928,7 +935,7 @@ drm_output_render_vulkan(struct drm_output_state *state, pixman_region32_t *dama
+ 	}
+ 	fd_update(&pstate->in_fence_fd, fence_fd);
+ 
+-	output->current_image = (output->current_image + 1) % ARRAY_LENGTH(output->renderbuffer);
++	output->current_image = (output->current_image + 1) % output->num_images;
+ 
+ 	return ret;
+ }
+diff --git a/libweston/backend-drm/drm-internal.h b/libweston/backend-drm/drm-internal.h
+index 3a922c0..73ca225 100644
+--- a/libweston/backend-drm/drm-internal.h
++++ b/libweston/backend-drm/drm-internal.h
+@@ -734,8 +734,10 @@ struct drm_output {
+ 	struct drm_plane_handle *cursor_handle;
+ 	int current_cursor;
+ 
++#define DRM_MAX_BUFFERS 16
++
+ 	struct gbm_surface *gbm_surface;
+-	struct drm_fb *renderbuffer_fb[2];
++	struct drm_fb *renderbuffer_fb[DRM_MAX_BUFFERS];
+ 	struct drm_fb *legacy_test_fb;
+ 	const struct pixel_format_info *format;
+ 	uint32_t gbm_bo_flags;
+@@ -764,8 +766,9 @@ struct drm_output {
+ 	/* only set when a writeback screenshot is ongoing */
+ 	struct drm_writeback_state *wb_state;
+ 
+-	struct drm_fb *dumb[2];
+-	weston_renderbuffer_t renderbuffer[2];
++	struct drm_fb *dumb[DRM_MAX_BUFFERS];
++	weston_renderbuffer_t renderbuffer[DRM_MAX_BUFFERS];
++	unsigned int num_images;
+ 	int current_image;
+ 
+ 	struct wl_event_source *pageflip_timer;
+diff --git a/libweston/backend-drm/drm.c b/libweston/backend-drm/drm.c
+index 62e5d94..06da778 100644
+--- a/libweston/backend-drm/drm.c
++++ b/libweston/backend-drm/drm.c
+@@ -536,7 +536,7 @@ drm_output_render_pixman(struct drm_output_state *state,
+ 	struct drm_output *output = state->output;
+ 	struct weston_compositor *ec = output->base.compositor;
+ 
+-	output->current_image ^= 1;
++	output->current_image = (output->current_image + 1) % output->num_images;
+ 
+ 	ec->renderer->repaint_output(&output->base, damage,
+ 				     output->renderbuffer[output->current_image]);
+@@ -2109,7 +2109,7 @@ drm_rb_discarded_cb(weston_renderbuffer_t rb, void *data)
+ 
+ 	assert(renderer->type == WESTON_RENDERER_PIXMAN);
+ 
+-	for (i = 0; i < ARRAY_LENGTH(output->renderbuffer); i++) {
++	for (i = 0; i < output->num_images; i++) {
+ 		if (rb == output->renderbuffer[i]) {
+ 			drm_fb_unref(output->dumb[i]);
+ 			output->dumb[i] = NULL;
+@@ -2136,7 +2136,7 @@ drm_rb_discarded_cb(weston_renderbuffer_t rb, void *data)
+ 		}
+ 	}
+ 
+-	assert(i != ARRAY_LENGTH(output->renderbuffer));
++	assert(i != output->num_images);
+ 
+ 	weston_log("failed to reload pixman dumb and render buffers");
+ 	return false;
+@@ -2196,7 +2196,7 @@ drm_output_init_pixman(struct drm_output *output, struct drm_backend *b)
+ 		goto err;
+ 
+ 	/* FIXME error checking */
+-	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
++	for (i = 0; i < output->num_images; i++) {
+ 		output->dumb[i] = drm_fb_create_dumb(device, w, h,
+ 						     options.format->format);
+ 		if (!output->dumb[i])
+@@ -2219,7 +2219,7 @@ drm_output_init_pixman(struct drm_output *output, struct drm_backend *b)
+ 	return 0;
+ 
+ err:
+-	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
++	for (i = 0; i < output->num_images; i++) {
+ 		if (output->dumb[i])
+ 			drm_fb_unref(output->dumb[i]);
+ 		if (output->renderbuffer[i])
+@@ -2248,7 +2248,7 @@ drm_output_fini_pixman(struct drm_output *output)
+ 		drm_plane_reset_state(output->scanout_handle->plane);
+ 	}
+ 
+-	for (i = 0; i < ARRAY_LENGTH(output->dumb); i++) {
++	for (i = 0; i < output->num_images; i++) {
+ 		renderer->destroy_renderbuffer(output->renderbuffer[i]);
+ 		drm_fb_unref(output->dumb[i]);
+ 		output->dumb[i] = NULL;
+@@ -3923,6 +3923,16 @@ drm_output_create(struct weston_backend *backend, const char *name)
+ 
+ 	output->device = device;
+ 	output->crtc = NULL;
++	output->num_images = 2;
++	{
++		const char *env = getenv("WESTON_DRM_MIN_BUFFERS");
++		if (env) {
++			int n = atoi(env);
++			if (n > 2)
++				output->num_images = MIN((unsigned int)n,
++							 DRM_MAX_BUFFERS);
++		}
++	}
+ 
+ 	wl_list_init(&output->disable_head);
+ 
