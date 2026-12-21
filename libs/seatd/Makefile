@@ -44,6 +44,7 @@ define Package/seatd/description
 endef
 
 MESON_ARGS += \
+	-Dwerror=false \
 	-Dlibseat-logind=disabled \
 	-Dlibseat-seatd=enabled \
 	-Dlibseat-builtin=disabled \

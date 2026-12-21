@@ -27,7 +27,7 @@ define Package/weston
   URL:=https://wayland.freedesktop.org/
   DEPENDS:=+gstreamer1-plugins-base +libcairo +libevdev +libdisplay-info \
 	+libgst1allocators +libgst1app +libgst1video +libgstreamer1 +libinput \
-	+libmesa +libpango +libseat +libwayland +libwebp +libxkbcommon +pixman \
+	+libmali +libpango +libseat +libwayland +libwebp +libxkbcommon +pixman \
 	+seatd +wayland-protocols +xkeyboard-config
 endef
 
